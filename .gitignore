@@ -23,6 +23,15 @@ reruns/
 datasets/
 .cache/
 
+# Secrets and environment variables
+.env
+.env.*
+!.env.example
+
+# Editor and system files
+.vscode/
+.idea/
+
 # OS
 .DS_Store
 Thumbs.db
