@@ -1,0 +1,291 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.82in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,graphicx,float,microtype,fancyhdr,xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\definecolor{linkblue}{HTML}{20556D}
+\usepackage[colorlinks=true,linkcolor=linkblue,citecolor=linkblue,urlcolor=linkblue]{hyperref}
+\hypersetup{pdftitle={Decoder-Only Transformers on WikiText-2},pdfauthor={Mahed Abdi}}
+\usepackage{caption}
+\graphicspath{{figures/}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+\setlength{\headheight}{14pt}
+\renewcommand{\headrulewidth}{0pt}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyfoot[L]{\small TransformerLM \textbar{} Technical report}
+\fancyfoot[R]{\small \thepage}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\newcommand{\PairFigures}[6]{%
+  \begin{figure}[H]
+  \begin{minipage}[t]{0.485\linewidth}\centering
+  \includegraphics[width=\linewidth]{#1}\caption{#2}\label{#3}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.485\linewidth}\centering
+  \includegraphics[width=\linewidth]{#4}\caption{#5}\label{#6}
+  \end{minipage}
+  \end{figure}}
+\newcommand{\SingleFigure}[3]{%
+  \begin{figure}[H]\centering
+  \includegraphics[width=0.48\linewidth]{#1}
+  \caption{#2}\label{#3}
+  \end{figure}}
+\newcommand{\HistoryFigure}[3]{%
+  \begin{figure}[H]\centering
+  \includegraphics[width=0.97\linewidth]{#1}
+  \caption{#2}\label{#3}
+  \end{figure}}
+\title{\textbf{Decoder-Only Transformers on WikiText-2}\\[4pt]
+\large Implementation and empirical evaluation in PyTorch}
+\author{Mahed Abdi}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+\begin{abstract}
+This technical study implements GPT-style decoder-only Transformers in PyTorch and compares three archived checkpoints on WikiText-2 with GPT-2 byte-pair encoding. GPT v1 used 24 blocks, width 128, and 11.20 million trainable parameters. GPT v2 used 12 blocks, width 256, and 22.40 million parameters. The v2 comparison includes a fixed-rate run and a 5,000-update cosine continuation from its final training checkpoint. On 284,613 test targets, the archived perplexities were 153.24 for v1, 164.90 for v2 at a constant learning rate, and 155.57 for v2 after cosine continuation. The cosine continuation achieved the lowest sampled validation perplexity (142.09), while v1 had the lowest test perplexity. Differences in model configuration, context length, and training history limit the architectural comparison. The cosine comparison combines a changed schedule with additional optimization. We document the implementation, reconstruct the available training record, and separate procedures that can be rerun from historical states that are unavailable.
+\end{abstract}
+
+\textbf{Keywords.} Decoder-only Transformer, language modeling, WikiText-2, perplexity, cosine decay.
+
+\section{Introduction}
+
+Autoregressive language models learn to assign probability to the next token using a preceding sequence. Implementing the model and its training loop directly makes the effects of batch construction, masking, parameter sharing, and evaluation context explicit. TransformerLM was developed as an independent project to investigate these choices on one laptop GPU. It uses PyTorch modules and primitives and defines its own model, optimization loop, and test scorer.
+
+The first objective was to implement a complete decoder-only pipeline, including learned embeddings, pre-normalized residual blocks, causal multi-head attention, weight tying, and dropout. The second was to compare a deeper, narrower configuration with a shallower, wider one under the available compute budget. The third was to examine the trajectory and held-out performance of GPT v2 after continuing training with a decaying learning rate. The implementation and results concern these particular runs on WikiText-2.
+
+The project progressed sequentially. Width, depth, context length, and batch size changed together between v1 and v2, and the cosine phase extended the fixed-rate v2 run. The resulting evidence supports descriptive comparisons of the saved checkpoints. An isolated effect would require an intervention in which other factors were held fixed, with replication across seeds.
+
+The cleaned notebook is the implementation reference. The original notebook's saved output and two text logs provide the measured traces and archived test metrics. Local checkpoint metadata establishes which snapshots were scored and how many optimizer updates they store. These sources together resolve discrepancies in the experiment summary and establish which parts of the training history can be recovered.
+
+\newpage
+\section{Background and related work}
+
+The Transformer replaces recurrence with attention and position-wise feed-forward layers \cite{vaswani2017}. The early GPT work applied a causal Transformer to autoregressive pretraining \cite{radford2018,radford2019}. This project follows that decoder-only design at a smaller scale. The models were initialized locally. GPT-2 supplies the tokenizer and vocabulary used for the experiments.
+
+Input-output weight tying reuses the embedding matrix as the vocabulary classifier, reducing parameter count and connecting embedding and prediction gradients \cite{press2017}. Dropout regularizes a network by introducing stochastic masking at training time \cite{srivastava2014}. Pre-layer normalization places normalization inside each residual branch, a layout studied for its effect on optimization \cite{xiong2020}. The project uses these design choices in both model sizes. The experiments contain no separate comparisons for tying, dropout, or layer-normalization placement.
+
+WikiText-2 was introduced with the pointer sentinel language-modeling work \cite{merity2016}. The dataset provides train, validation, and test partitions. This project uses its raw-text configuration and a GPT-2 tokenization pipeline; perplexity is defined per GPT-2 token under the windowing protocol described below.
+
+\section{Methodology}
+
+\subsection{Data and tokenization}
+
+The dataset identifier is \texttt{Salesforce/wikitext}, configuration \texttt{wikitext-2-raw-v1} \cite{wikihf}. Each split is concatenated separately with one newline between its text rows. Row order, whitespace, and blank rows are preserved. The joined text is encoded using tiktoken's \texttt{gpt2} byte-pair encoding and \texttt{encode\_ordinary}, without extra boundary tokens \cite{tiktoken}. The vocabulary has 50,257 entries. The cleaned notebook pins the dataset revision documented in the repository README. Reprocessing that cached revision yielded the split counts in Table~\ref{tab:data}.
+
+\begin{table}[H]
+\centering
+\caption{Split sizes after GPT-2 BPE tokenization.}
+\label{tab:data}
+\begin{tabular}{lr}
+\toprule
+Split & Token IDs \\
+\midrule
+Train & 2,403,644 \\
+Validation & 248,461 \\
+Test & 284,614 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Contiguous window sampling}
+
+Let $s=(s_0,\ldots,s_{M-1})$ be the token stream for one split, $B$ the batch size, and $T$ the model context length. For each row $b$, draw a start $i_b$ uniformly and independently from the integers $0$ through $M-T-1$. Take $T+1$ consecutive IDs and form shifted inputs and targets.
+\begin{equation}
+X_{b,t}=s_{i_b+t},\qquad Y_{b,t}=s_{i_b+t+1},\qquad 0\leq t<T .
+\end{equation}
+Starts are sampled with replacement across rows and updates. Overlapping windows are possible, and some positions can be revisited before others are sampled once. The update counts therefore describe sampled training work. They do not specify a sequence of complete passes through the corpus.
+
+\newpage
+\section{Implementation}
+
+\subsection{Embeddings and causal self-attention}
+
+Let $d$ denote model width, $H$ the number of attention heads, and $d_h=d/H$. A token at position $t$ is represented by the sum of its row from the shared vocabulary embedding $E$ and the learned position embedding $P_t$. Dropout is applied to this sum. Both embedding tables are initialized from a normal distribution with mean 0 and standard deviation 0.02. Position indices start at zero in each input window.
+
+For normalized hidden states $U$, the projections $Q_j$, $K_j$, and $V_j$ in head $j$ are obtained by right-multiplying $U$ by separate bias-free matrices $W^Q_j$, $W^K_j$, and $W^V_j$ of shape $d\times d_h$. Tensors are batched as $(B,H,T,d_h)$. The additive mask $M$ has entries zero at and below its diagonal and $-\infty$ above it. The intended head computation is
+\begin{equation}
+A_j=D_p\!\left[\mathrm{softmax}\!\left(Q_jK_j^\top/\sqrt{d_h}+M\right)\right]V_j ,
+\end{equation}
+where the softmax is along key positions and $D_p$ is training-time dropout. Head outputs are concatenated along the feature dimension, projected by a bias-free $d\times d$ output matrix, and passed through output dropout.
+
+The saved implementation delegates the masked score calculation, softmax, and value aggregation to PyTorch's \texttt{scaled\_dot\_product\_attention} with \texttt{is\_causal=True} \cite{sdpa}. It supplies dropout probability 0.1 in training mode and zero at evaluation. An explicit attention implementation would construct and mask the quadratic score tensor before applying softmax. SDPA expresses the same operation and can dispatch to kernels that reduce intermediate memory traffic when supported. The earlier manual implementation and a timing or memory comparison are absent from the archived sources; the report attributes no measured speedup to the switch.
+
+\subsection{Pre-normalized block and vocabulary projection}
+
+Each block uses two pre-layer-normalized residual branches, with independently learned scale and bias in each normalization. Its position-wise feed-forward network expands from $d$ to $4d$, applies GELU, and projects back to $d$. Both feed-forward maps have a bias. The attention and feed-forward weights use Xavier uniform initialization, and feed-forward biases start at zero. GELU applies $x\Phi(x)$ elementwise, where $\Phi$ is the standard normal cumulative distribution function \cite{gelu}.
+\begin{equation}
+U'=U+\mathrm{Attn}(\mathrm{LN}_1(U)),\qquad
+U''=U'+D_p\!\left[\mathrm{FFN}(\mathrm{LN}_2(U'))\right] .
+\end{equation}
+Dropout probability is 0.1 for the embeddings, attention weights, attention output, and feed-forward output. The original GPT constructor failed to forward a changed dropout setting to its blocks. The cleaned version forwards it, which preserves the 0.1 setting documented for these runs.
+
+After the final block, $h_{b,t}$ is the output of the final layer normalization. The bias-free vocabulary logits are $z_{b,t}=h_{b,t}E^\top$. Training minimizes mean next-token cross-entropy over the batch.
+\begin{equation}
+\mathcal L_{\mathrm{batch}}=-\frac{1}{BT}\sum_{b=1}^{B}\sum_{t=0}^{T-1}
+  \log \big[\mathrm{softmax}(z_{b,t})\big]_{Y_{b,t}} .
+\end{equation}
+The same matrix $E$ receives gradients through input lookup and output projection. Tying avoids allocating a second $Vd$-element matrix, where $V$ is vocabulary size.
+
+\newpage
+\section{Experimental setup and training history}
+
+\begin{table}[H]
+\centering
+\caption{Model and batch settings. The v2 architecture, dropout and batch size are shared across its two phases. All architectures use tied embeddings.}
+\label{tab:models}
+\begin{tabular}{lrrrrrr}
+\toprule
+Configuration & Blocks & Width & Heads & Head dim. & Context & Batch \\
+\midrule
+GPT v1 & 24 & 128 & 4 & 32 & 128 & 48 \\
+GPT v2 constant LR & 12 & 256 & 4 & 64 & 256 & 16 \\
+GPT v2 cosine & 12 & 256 & 4 & 64 & 256 & 16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Optimization and validation}
+
+The documented training path uses AdamW with $(\beta_1,\beta_2)=(0.9,0.95)$, $\epsilon=10^{-8}$, and decoupled weight decay 0.1 \cite{adamw,torchadamw}. It zeroes gradients, runs the forward and loss computation under CUDA BF16 autocast, backpropagates, clips the global gradient norm to 1.0, and updates the parameters. The notebook keeps weights in FP32 and does not use a loss scaler in the BF16 path. Autocast chooses precision by operation \cite{amp}. Training estimates are produced in evaluation mode on randomly drawn training windows. Validation estimates are computed the same way on validation windows. The documented protocol averages 100 batches per split at each 100-step check, with FP32 evaluation and dropout disabled. The original v2 constant-rate loop is unavailable, so its sampling count and precise evaluation timing cannot be independently confirmed.
+
+\subsection{GPT v1 history and the fixed-rate v2 run}
+
+The GPT v1 evidence consists of historical run A, the later batch-48 run B, a cosine experiment reported after constant-rate training, and a continuation saved in the original notebook. A and B have their own step labels. There is no verified checkpoint or optimizer-state chain between them or from either into the notebook continuation. We prioritize exact researcher-supplied measurements, then original notebook outputs, cleaned artifacts, and written summaries. The full historical logs and the conversion from local to cumulative step labels remain unavailable.
+
+The preserved notebook code restores model and AdamW states, resets the learning rate, and starts a fresh 5,000-update cosine schedule. Its output spans notebook labels 2,700 through 7,600. It evaluates and saves before the update at each reported step. The best and latest artifacts have labels 7,300 and 7,600 and AdamW counters 35,897 and 36,197. The scheduler counters imply a starting checkpoint label of 2,600. The starting weights and prior best artifact are unavailable.
+
+GPT v2 constant LR uses $10^{-4}$. The log row labeled 24,400 matches the best checkpoint at optimizer update 24,401, and label 25,000 matches the latest checkpoint at update 25,001. The cleaned notebook reconstructs a fresh 25,001-update run, checking after updates 1, 101, and every 100 thereafter. This convention matches the saved checkpoint counters. The historical order of evaluation, update, and save is unknown. The published trace preserves both observations at each of the repeated labels 1,900 and 4,800.
+
+\subsection{GPT v2 cosine continuation}
+
+The v2 cosine phase restores the model and AdamW state from the constant-rate \texttt{latest} snapshot at update 25,001. It starts a fresh half-cosine schedule with no warmup or restarts. Let $s$ be the number of completed phase updates, $S=5000$, $\eta_{\max}=10^{-4}$, and $\eta_{\min}=10^{-5}$.
+\begin{equation}
+\eta(s)=\eta_{\min}+\frac{\eta_{\max}-\eta_{\min}}{2}
+   \left[1+\cos\!\left(\pi\frac{\min(s,S)}{S}\right)\right] .
+\end{equation}
+\newpage
+\section{Evaluation and results}
+
+\subsection{Held-out scoring}
+
+Within each run, the selected checkpoint is the one saved as \texttt{best} by the sampled validation criterion. For the test pass, the model uses its own context length $T$ and fixed, non-overlapping input windows. For a window starting at $a$ in the stream, $m_a=\min(T,M-1-a)$ inputs are scored against their right-shifted targets. The final partial window is included. Each target after the first token contributes once, yielding $N=M-1=284{,}613$ scored targets.
+\begin{equation}
+\overline{\ell}_{\mathrm{test}}=-\frac{1}{N}\sum_a\sum_{t=0}^{m_a-1}
+ \log p_\theta(s_{a+t+1}\mid s_a,\ldots,s_{a+t}),
+ \qquad \mathrm{PPL}_{\mathrm{test}}=\exp(\overline{\ell}_{\mathrm{test}}) .
+\end{equation}
+Cross-entropy is summed in FP32 within a window and divided by the total number of targets. The models score the same target IDs. Resetting context at every boundary means that $T=128$ and $T=256$ create different available histories for some predictions. Separate corpus estimates are obtained on validation and test using different sampling procedures.
+
+\subsection{Archived checkpoint results}
+
+\begin{table}[H]
+\centering
+\caption{Results for the archived best-validation checkpoint of each experiment. Validation perplexity comes from sampled validation batches. Test perplexity comes from the full windowed test pass. All test rows use the same 284,613 target IDs.}
+\label{tab:results}
+\begin{tabular}{lrrrrr}
+\toprule
+Experiment & Saved step & Val. loss & Val. PPL & Test loss & Test PPL \\
+\midrule
+GPT v1 & 7,300 & 4.9692 & 143.91 & 5.0320 & 153.24 \\
+GPT v2 constant LR & 24,401 & 5.0247 & 152.13 & 5.1054 & 164.90 \\
+GPT v2 cosine & 29,401 & 4.9564 & 142.09 & 5.0471 & 155.57 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The earlier summary's v1 value of 4.9738 and 144.58 is supported by run B at its step 9,300. The notebook and checkpoint metadata support 4.9692 and 143.91 for the v1 weights scored on test. The retained checkpoint has label 7,300 and unrounded validation loss 4.9691959476. Two notebook rows round to the same loss. This is the lowest loss across the material recovered here; the full historical minimum is unknown.
+
+\begin{table}[H]
+\centering
+\caption{Lowest observed validation loss within each available GPT v1 excerpt. Each step belongs to the source named in its row.}
+\label{tab:v1history}
+\begin{tabular}{lrrr}
+\toprule
+Source excerpt & Step label & Val. loss & Val. PPL \\
+\midrule
+Historical run A & 9,200 & 5.4133 & 224.36 \\
+Historical run B & 9,300 & 4.9738 & 144.58 \\
+Cosine console excerpt & 500 & 4.9786 & 145.28 \\
+Cosine reported global labels & 28,000 & 4.9975 & 148.04 \\
+Notebook continuation & 7,300 & 4.9692 & 143.91 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The three state dictionaries were checked against the documented model shapes. A full CPU test pass recovered all displayed test losses and both displayed v2 perplexities. The original and cleaned v1 scorers gave the same CPU value, approximately 153.23431, which rounds to 153.23. The archived result is 153.24. The CPU check corroborates the scorer at the reported loss precision and records the last-digit difference in perplexity.
+
+\newpage
+\subsection{GPT v1 Training Dynamics}
+
+\HistoryFigure{gpt_v1_losses.pdf}{Training and Validation Loss Across GPT v1 Experiments}{fig:v1}
+
+\HistoryFigure{gpt_v1_validation_perplexity.pdf}{Validation Perplexity Across GPT v1 Experiments}{fig:v1ppl}
+
+Figures~\ref{fig:v1} and~\ref{fig:v1ppl} show observations from the original notebook and historical conversation logs. Each panel uses its source's step labels. The diamond marks the archived test checkpoint. The two cosine panels share one identifiable observation.
+
+At label 3,000, run A reports train loss 5.1015 and validation loss 5.5988. Run B reports 3.9793 and 5.0288. The saved notebook continuation reports 3.8166 and 5.0008 at its own label 3,000. The value near 3.8 describes training during the continuation. Run A's recorded validation estimates improved through 9,200 and rose again by 9,800. Run B also fluctuated before its lowest recorded validation estimate at 9,300. These are within-run comparisons.
+
+The console prints step 2,000 for the cosine observation with train loss 3.8484, validation loss 5.0046, perplexity 149.10, and learning rate 0.00009350. The researcher also supplied that observation under global label 27,000. The CSV keeps both labels with their sources. The global labels 28,000 and 29,000 have no verified console equivalents. A general step offset and any link to the notebook continuation remain unverified.
+
+\newpage
+\subsection{GPT v2 training and learning-rate trajectories}
+
+The schedule is stepped after each optimizer update and follows a cosine annealing shape \cite{sgdr}. The archived endpoint is global update 30,001 at the learning-rate floor. The best-validation snapshot was saved at phase update 4,400 (global update 29,401).
+
+\SingleFigure{gpt_v2_constant_losses.pdf}{Fixed-rate GPT v2 loss estimates from the text log. All 253 rows are included, including repeated step labels.}{fig:constant}
+
+\PairFigures{gpt_v2_cosine_losses.pdf}{GPT v2 cosine-phase loss estimates. Phase update zero is the constant-LR endpoint. The first recorded estimate is at update 100.}{fig:cosine}{cosine_learning_rate.pdf}{Cosine-phase learning rate. The line is the configured schedule and the markers are the 50 values recorded during training.}{fig:lr}
+
+For the fixed-rate v2 run, sampled validation loss fell from 10.8983 at the first logged step to 5.0518 at the final logged step. The lowest logged value was 5.0247. The plotted v2 series retain their source ordering and are unsmoothed.
+
+The first logged cosine-phase validation estimate was 5.0495. Validation reached 4.9564 at phase update 4,400 before ending at 4.9947. The best and last checkpoints therefore describe different points on the trajectory. The curvature in Figure~\ref{fig:lr} comes from the specified schedule, with measured rates displayed separately at the logging cadence.
+
+\newpage
+\section{Discussion}
+
+\PairFigures{validation_perplexity.pdf}{Best validation perplexity recorded during checkpoint selection. Lower values are better.}{fig:val}{test_perplexity.pdf}{Archived test perplexity for the same selected checkpoints. The input context is 128 tokens for v1 and 256 tokens for v2.}{fig:test}
+
+\SingleFigure{parameter_counts.pdf}{Trainable parameter counts. Both GPT v2 phases use the same architecture and parameter count.}{fig:params}
+
+\subsection{Architecture, parameters, and batches}
+
+The trainable count for $L$ blocks, vocabulary size $V$, width $d$, and context $T$ is $(V+T)d+L(12d^2+9d)+2d$. Four attention matrices contribute $4d^2$ per block, two feed-forward matrices contribute $8d^2$, and feed-forward biases plus two layer normalizations contribute $9d$. The final layer normalization contributes $2d$. This yields 11,195,776 parameters for v1 and 22,396,672 for v2. The wider model has roughly twice the capacity by parameter count despite having half as many blocks. Tying avoids an additional 6,432,896 parameters in v1 and 12,865,792 in v2.
+
+The documented batch-48 v1 configuration exposes 6,144 targets per update and 4,096 per v2 update. The v2 continuation adds 20,480,000 sampled training targets at the recorded batch size, including possible repetitions. This target count measures the batch workload. Earlier v1 settings are incomplete, so the final batch cannot be extrapolated to all v1 optimizer steps. V1 had the best archived test score, with depth, width, context, batch workload, and training history changing together across the two architectures.
+
+\subsection{Continuation and validation-to-test ranking}
+
+V2 test loss fell by 0.0583 nats per target and perplexity by 9.33 (about 5.7\%) after cosine continuation. A matched comparison would branch from the same weights and AdamW state, run each schedule for 5,000 more updates with matched settings, and repeat across seeds. The observed comparison combines the learning-rate change, the additional updates, and checkpoint selection at different times.
+
+Among the test checkpoints, v2 cosine had the lowest sampled validation perplexity and v1 had the lowest test perplexity. Validation uses randomly sampled windows and selects checkpoints. Test scoring uses a fixed pass on a separate split with model-specific boundaries. Split content, window sampling, and checkpoint selection may each contribute to the ranking change.
+
+\newpage
+\section{Limitations and reproducibility}
+
+\subsection{Experimental scope and hardware}
+
+WikiText-2 and the 11--22 million parameter models define a small experimental setting. Only one archived checkpoint per configuration was evaluated on test. Between-seed variation is unknown. The project has no isolated ablations of depth, width, context length, batch size, dropout, weight tying, or attention kernel. Training budgets differ and the full v1 budget is unknown. Sampling with replacement makes the exact examples and optimizer trajectory depend on the RNG state. Sampled validation and non-overlapping test windows measure different quantities; model-specific window boundaries also limit cross-architecture comparability.
+
+The project was run on Arch Linux with an NVIDIA GeForce RTX 4060 Laptop GPU with 8 GB of VRAM. The archived v1 output contains a CUDA allocation warning citing a request of about 1.15 GiB with about 1.06 GiB free at that moment. This is a point observation. No systematic wall-clock training times, peak VRAM, throughput, or attention-kernel measurements were recorded. The notebook's later reference environment is Python 3.14.10, PyTorch 2.14.1, Hugging Face Datasets 5.2.0, and tiktoken 0.14.0. The historical environment was not separately locked for each phase.
+
+\subsection{What can be rerun}
+
+The repository is intended to distribute the notebooks, configuration and execution instructions, available logs, figure source, results CSV, and report. Model checkpoints are intentionally excluded from the public deliverables. The README shows how to use a CUDA-enabled PyTorch build with BF16 support to train v2 from random initialization for 25,001 updates at the fixed rate, then continue from the generated latest checkpoint for 5,000 cosine updates. The notebook's training cells are gated, and each rerun uses its own output directory. Both v2 architectures can be evaluated from the newly generated best checkpoints.
+
+GPT v1 can also be initialized and trained with the documented architecture and settings. This constitutes a new run because the pre-continuation states and earlier schedule are unavailable. The README supplies a from-scratch recipe and labels its budget as a new choice. The archived table remains a record of the original checkpoints. New runs may take several hours depending on hardware and evaluation cadence; that is planning guidance, since no training duration was measured. CPU is sufficient for checkpoint evaluation. Exact historical weights and metrics require the original states, which are outside the public release.
+
+\section{Conclusion and future work}
+
+TransformerLM implements the full training and test path for two GPT-style models and records three checkpoints on WikiText-2. The narrower, deeper v1 had the lowest recorded test perplexity at 153.24. Continuing v2 with cosine decay improved its observed test perplexity from 164.90 to 155.57 and yielded the lowest sampled validation perplexity. These findings describe the archived runs.
+
+A controlled follow-up would compare constant and cosine branches from the same v2 endpoint, match optimizer updates and sampled tokens, and repeat across seeds. A second comparison could hold the test context fixed across architectures and use an exhaustive validation scorer. Recording wall time, peak allocated VRAM, kernel selection, seeds, and checkpoint provenance would make future results easier to interpret and rerun.
+
+\newpage
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+\end{document}
